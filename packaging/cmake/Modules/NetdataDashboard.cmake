@@ -16,6 +16,44 @@ function(handle_braindead_versioning_insanity prefix)
   endif()
 endfunction()
 
+# Generate .gz siblings for compressible dashboard assets.
+#
+# The web server serves <file>.gz verbatim (with Content-Encoding: gzip and a
+# known Content-Length) to clients that accept gzip, instead of compressing
+# the file on the fly for every request. Generation is best-effort: without a
+# gzip program the server simply falls back to runtime compression.
+function(precompress_dashboard_assets prefix)
+  find_program(GZIP NAMES gzip DOC "GZIP compression program")
+
+  if(GZIP STREQUAL "GZIP-NOTFOUND")
+    message(STATUS "  gzip not found, skipping dashboard asset precompression")
+    return()
+  endif()
+
+  message(STATUS "  Precompressing dashboard assets")
+
+  file(GLOB_RECURSE compressible_files
+       "${prefix}/*.js"
+       "${prefix}/*.css"
+       "${prefix}/*.html"
+       "${prefix}/*.json"
+       "${prefix}/*.svg"
+       "${prefix}/*.txt"
+       "${prefix}/*.map"
+       "${prefix}/*.webmanifest")
+
+  if(compressible_files)
+    execute_process(COMMAND "${GZIP}" -9 -k -f ${compressible_files}
+                    RESULT_VARIABLE gzip_result)
+
+    if(gzip_result)
+      message(WARNING "  Failed to precompress dashboard assets, runtime compression will be used")
+    endif()
+  endif()
+
+  message(STATUS "  Precompressing dashboard assets -- Done")
+endfunction()
+
 # Bundle the dashboard code for inclusion during install.
 #
 # This is unfortunately complicated due to how we need to handle the
@@ -54,6 +92,8 @@ function(bundle_dashboard)
   message(STATUS "  Extracting dashboard code -- Done")
 
   handle_braindead_versioning_insanity("${dashboard_src_prefix}")
+
+  precompress_dashboard_assets("${dashboard_src_prefix}")
 
   message(STATUS "  Generating CMakeLists.txt file for dashboard code")
   set(rules "")
