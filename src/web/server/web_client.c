@@ -208,7 +208,7 @@ static void web_client_reset_allocations(struct web_client *w, bool free_all) {
 
     web_client_reset_permissions(w);
     web_client_clear_mcp_preview_key(w);
-    web_client_flag_clear(w, WEB_CLIENT_ENCODING_GZIP|WEB_CLIENT_ENCODING_DEFLATE);
+    web_client_flag_clear(w, WEB_CLIENT_ENCODING_GZIP|WEB_CLIENT_ENCODING_DEFLATE|WEB_CLIENT_ENCODING_BROTLI);
     web_client_flag_clear(w, WEB_CLIENT_FLAG_ACCEPT_JSON |
                              WEB_CLIENT_FLAG_ACCEPT_SSE |
                              WEB_CLIENT_FLAG_ACCEPT_TEXT);
@@ -511,20 +511,36 @@ static int web_server_static_file(struct web_client *w, char *filename) {
     if(is_dir && !web_client_flag_check(w, WEB_CLIENT_FLAG_PATH_HAS_TRAILING_SLASH))
         return append_slash_to_url_and_redirect(w);
 
-    // prefer a precompressed sibling (<file>.gz) when the client accepts gzip;
-    // it is served verbatim with Content-Encoding: gzip and a known Content-Length,
-    // skipping runtime compression and chunked transfer for this response
-    bool precompressed = false;
+    // prefer a precompressed sibling (<file>.br or <file>.gz) matching the client's
+    // accepted encodings; it is served verbatim with the right Content-Encoding and a
+    // known Content-Length, skipping runtime compression and chunked transfer
+    const char *precompressed_encoding = NULL;
     char serve_filename[FILENAME_MAX + 1];
     strncpyz(serve_filename, web_filename, FILENAME_MAX);
-    if(web_client_flag_check(w, WEB_CLIENT_ENCODING_GZIP) && S_ISREG(statbuf.st_mode)) {
-        char gz_filename[FILENAME_MAX + 1];
-        if(snprintfz(gz_filename, sizeof(gz_filename), "%s.gz", web_filename) < (int)sizeof(gz_filename)) {
-            struct stat gz_statbuf;
-            if(stat(gz_filename, &gz_statbuf) == 0 && S_ISREG(gz_statbuf.st_mode) && gz_statbuf.st_size > 0) {
-                strncpyz(serve_filename, gz_filename, FILENAME_MAX);
-                statbuf = gz_statbuf;
-                precompressed = true;
+    if(S_ISREG(statbuf.st_mode)) {
+        static const struct {
+            WEB_CLIENT_FLAGS flag;
+            const char *extension;
+            const char *encoding;
+        } precompressed_variants[] = {
+            { WEB_CLIENT_ENCODING_BROTLI, ".br", "br"   },
+            { WEB_CLIENT_ENCODING_GZIP,   ".gz", "gzip" },
+        };
+
+        for(size_t i = 0; i < sizeof(precompressed_variants) / sizeof(precompressed_variants[0]); i++) {
+            if(!web_client_flag_check(w, precompressed_variants[i].flag))
+                continue;
+
+            char sibling_filename[FILENAME_MAX + 1];
+            if(snprintfz(sibling_filename, sizeof(sibling_filename), "%s%s", web_filename, precompressed_variants[i].extension) >= (int)sizeof(sibling_filename))
+                continue;
+
+            struct stat sibling_statbuf;
+            if(stat(sibling_filename, &sibling_statbuf) == 0 && S_ISREG(sibling_statbuf.st_mode) && sibling_statbuf.st_size > 0) {
+                strncpyz(serve_filename, sibling_filename, FILENAME_MAX);
+                statbuf = sibling_statbuf;
+                precompressed_encoding = precompressed_variants[i].encoding;
+                break;
             }
         }
     }
@@ -536,9 +552,9 @@ static int web_server_static_file(struct web_client *w, char *filename) {
     else {
         fd = open(serve_filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 
-        if(fd == -1 && precompressed) {
+        if(fd == -1 && precompressed_encoding) {
             // the precompressed sibling vanished between stat() and open() - fall back to the original
-            precompressed = false;
+            precompressed_encoding = NULL;
             strncpyz(serve_filename, web_filename, FILENAME_MAX);
             if(stat(web_filename, &statbuf) == 0 && S_ISREG(statbuf.st_mode))
                 fd = open(serve_filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
@@ -630,12 +646,12 @@ static int web_server_static_file(struct web_client *w, char *filename) {
     w->response.data->content_type = contenttype_for_filename(web_filename);
     netdata_log_debug(D_WEB_CLIENT_ACCESS, "%llu: Sending file '%s' (%"PRId64" bytes, fd %d).", w->id, serve_filename, (int64_t)statbuf.st_size, w->fd);
 
-    if(precompressed) {
-        // the payload is already gzip compressed - disable runtime compression
+    if(precompressed_encoding) {
+        // the payload is already compressed - disable runtime compression
         // and chunked transfer, and declare the encoding explicitly
         web_client_release_deflate(w);
         w->response.zoutput = false;
-        buffer_strcat(w->response.header, "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n");
+        buffer_sprintf(w->response.header, "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n", precompressed_encoding);
     }
 
     w->mode = HTTP_REQUEST_MODE_GET;

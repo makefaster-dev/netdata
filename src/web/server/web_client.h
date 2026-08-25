@@ -33,6 +33,7 @@ typedef enum __attribute__((packed)) {
     WEB_CLIENT_ENCODING_GZIP                = (1 << 2),
     WEB_CLIENT_ENCODING_DEFLATE             = (1 << 3),
     WEB_CLIENT_CHUNKED_TRANSFER             = (1 << 4), // chunked transfer (used with zlib compression)
+    WEB_CLIENT_ENCODING_BROTLI              = (1u << 31), // the client accepts brotli; used only to select precompressed .br siblings
 
     WEB_CLIENT_FLAG_WAIT_RECEIVE            = (1 << 5), // we are waiting more input data
     WEB_CLIENT_FLAG_WAIT_SEND               = (1 << 6), // we have data to send to the client

@@ -16,17 +16,20 @@ function(handle_braindead_versioning_insanity prefix)
   endif()
 endfunction()
 
-# Generate .gz siblings for compressible dashboard assets.
+# Generate .gz (and .br when a brotli program exists) siblings for
+# compressible dashboard assets.
 #
-# The web server serves <file>.gz verbatim (with Content-Encoding: gzip and a
-# known Content-Length) to clients that accept gzip, instead of compressing
-# the file on the fly for every request. Generation is best-effort: without a
-# gzip program the server simply falls back to runtime compression.
+# The web server serves <file>.br / <file>.gz verbatim (with the matching
+# Content-Encoding and a known Content-Length) to clients that accept those
+# encodings, instead of compressing the file on the fly for every request.
+# Generation is best-effort: without the compressors the server simply falls
+# back to runtime compression.
 function(precompress_dashboard_assets prefix)
   find_program(GZIP NAMES gzip DOC "GZIP compression program")
+  find_program(BROTLI NAMES brotli DOC "Brotli compression program")
 
-  if(GZIP STREQUAL "GZIP-NOTFOUND")
-    message(STATUS "  gzip not found, skipping dashboard asset precompression")
+  if(GZIP STREQUAL "GZIP-NOTFOUND" AND BROTLI STREQUAL "BROTLI-NOTFOUND")
+    message(STATUS "  No compressor found, skipping dashboard asset precompression")
     return()
   endif()
 
@@ -43,11 +46,22 @@ function(precompress_dashboard_assets prefix)
        "${prefix}/*.webmanifest")
 
   if(compressible_files)
-    execute_process(COMMAND "${GZIP}" -9 -k -f ${compressible_files}
-                    RESULT_VARIABLE gzip_result)
+    if(NOT GZIP STREQUAL "GZIP-NOTFOUND")
+      execute_process(COMMAND "${GZIP}" -9 -k -f ${compressible_files}
+                      RESULT_VARIABLE gzip_result)
 
-    if(gzip_result)
-      message(WARNING "  Failed to precompress dashboard assets, runtime compression will be used")
+      if(gzip_result)
+        message(WARNING "  Failed to gzip dashboard assets, runtime compression will be used")
+      endif()
+    endif()
+
+    if(NOT BROTLI STREQUAL "BROTLI-NOTFOUND")
+      execute_process(COMMAND "${BROTLI}" -q 11 -k -f ${compressible_files}
+                      RESULT_VARIABLE brotli_result)
+
+      if(brotli_result)
+        message(WARNING "  Failed to brotli-compress dashboard assets, gzip or runtime compression will be used")
+      endif()
     endif()
   endif()
 

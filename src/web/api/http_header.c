@@ -133,8 +133,31 @@ static void http_header_host(struct web_client *w, const char *v, size_t len) {
     w->server_host = strdupz(buffer);
 }
 
+// check for an exact coding token in an Accept-Encoding value,
+// so that e.g. "br" does not match inside another token name
+static bool accept_encoding_has_token(const char *v, const char *token) {
+    size_t token_len = strlen(token);
+    const char *s = v;
+
+    while((s = strcasestr(s, token))) {
+        bool starts = (s == v) || s[-1] == ',' || s[-1] == ' ' || s[-1] == '\t';
+        char e = s[token_len];
+        bool ends = (e == '\0' || e == ',' || e == ';' || e == ' ' || e == '\t');
+
+        if(starts && ends)
+            return true;
+
+        s += token_len;
+    }
+
+    return false;
+}
+
 static void http_header_accept_encoding(struct web_client *w, const char *v, size_t len __maybe_unused) {
     if(web_enable_gzip) {
+        if(accept_encoding_has_token(v, "br"))
+            web_client_flag_set(w, WEB_CLIENT_ENCODING_BROTLI);
+
         if(strcasestr(v, "gzip"))
             web_client_enable_deflate(w, true);
 
