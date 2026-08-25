@@ -104,6 +104,22 @@ static inline void web_client_reset_zchunk_send_state(struct web_client *w) {
     w->response.zchunk_header[0] = '\0';
 }
 
+// release a runtime deflate stream, if one was initialized for this request
+static void web_client_release_deflate(struct web_client *w) {
+    if(w->response.zinitialized) {
+        deflateEnd(&w->response.zstream);
+        w->response.zsent = 0;
+        w->response.zhave = 0;
+        web_client_reset_zchunk_send_state(w);
+        w->response.zstream.avail_in = 0;
+        w->response.zstream.avail_out = 0;
+        w->response.zstream.total_in = 0;
+        w->response.zstream.total_out = 0;
+        w->response.zinitialized = false;
+        web_client_flag_clear(w, WEB_CLIENT_CHUNKED_TRANSFER);
+    }
+}
+
 static inline char *strip_control_characters(char *url) {
     if(!url) return "";
 
@@ -184,18 +200,7 @@ static void web_client_reset_allocations(struct web_client *w, bool free_all) {
     w->websocket.server_max_window_bits = 0;
 
     // if we had enabled compression, release it
-    if(w->response.zinitialized) {
-        deflateEnd(&w->response.zstream);
-        w->response.zsent = 0;
-        w->response.zhave = 0;
-        web_client_reset_zchunk_send_state(w);
-        w->response.zstream.avail_in = 0;
-        w->response.zstream.avail_out = 0;
-        w->response.zstream.total_in = 0;
-        w->response.zstream.total_out = 0;
-        w->response.zinitialized = false;
-        web_client_flag_clear(w, WEB_CLIENT_CHUNKED_TRANSFER);
-    }
+    web_client_release_deflate(w);
 
     memset(w->transaction, 0, sizeof(w->transaction));
     memset(&w->auth, 0, sizeof(w->auth));
@@ -203,7 +208,7 @@ static void web_client_reset_allocations(struct web_client *w, bool free_all) {
 
     web_client_reset_permissions(w);
     web_client_clear_mcp_preview_key(w);
-    web_client_flag_clear(w, WEB_CLIENT_ENCODING_GZIP|WEB_CLIENT_ENCODING_DEFLATE);
+    web_client_flag_clear(w, WEB_CLIENT_ENCODING_GZIP|WEB_CLIENT_ENCODING_DEFLATE|WEB_CLIENT_ENCODING_BROTLI);
     web_client_flag_clear(w, WEB_CLIENT_FLAG_ACCEPT_JSON |
                              WEB_CLIENT_FLAG_ACCEPT_SSE |
                              WEB_CLIENT_FLAG_ACCEPT_TEXT);
@@ -506,12 +511,55 @@ static int web_server_static_file(struct web_client *w, char *filename) {
     if(is_dir && !web_client_flag_check(w, WEB_CLIENT_FLAG_PATH_HAS_TRAILING_SLASH))
         return append_slash_to_url_and_redirect(w);
 
+    // prefer a precompressed sibling (<file>.br or <file>.gz) matching the client's
+    // accepted encodings; it is served verbatim with the right Content-Encoding and a
+    // known Content-Length, skipping runtime compression and chunked transfer
+    const char *precompressed_encoding = NULL;
+    char serve_filename[FILENAME_MAX + 1];
+    strncpyz(serve_filename, web_filename, FILENAME_MAX);
+    if(S_ISREG(statbuf.st_mode)) {
+        static const struct {
+            WEB_CLIENT_FLAGS flag;
+            const char *extension;
+            const char *encoding;
+        } precompressed_variants[] = {
+            { WEB_CLIENT_ENCODING_BROTLI, ".br", "br"   },
+            { WEB_CLIENT_ENCODING_GZIP,   ".gz", "gzip" },
+        };
+
+        for(size_t i = 0; i < sizeof(precompressed_variants) / sizeof(precompressed_variants[0]); i++) {
+            if(!web_client_flag_check(w, precompressed_variants[i].flag))
+                continue;
+
+            char sibling_filename[FILENAME_MAX + 1];
+            if(snprintfz(sibling_filename, sizeof(sibling_filename), "%s%s", web_filename, precompressed_variants[i].extension) >= (int)sizeof(sibling_filename))
+                continue;
+
+            struct stat sibling_statbuf;
+            if(stat(sibling_filename, &sibling_statbuf) == 0 && S_ISREG(sibling_statbuf.st_mode) && sibling_statbuf.st_size > 0) {
+                strncpyz(serve_filename, sibling_filename, FILENAME_MAX);
+                statbuf = sibling_statbuf;
+                precompressed_encoding = precompressed_variants[i].encoding;
+                break;
+            }
+        }
+    }
+
     // Avoid open-time effects for known special objects; O_NONBLOCK covers FIFO replacement races.
     int fd = -1;
     if(!S_ISREG(statbuf.st_mode))
         errno = EINVAL;
-    else
-        fd = open(web_filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    else {
+        fd = open(serve_filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+
+        if(fd == -1 && precompressed_encoding) {
+            // the precompressed sibling vanished between stat() and open() - fall back to the original
+            precompressed_encoding = NULL;
+            strncpyz(serve_filename, web_filename, FILENAME_MAX);
+            if(stat(web_filename, &statbuf) == 0 && S_ISREG(statbuf.st_mode))
+                fd = open(serve_filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        }
+    }
 
     if(fd != -1 && fstat(fd, &statbuf) != 0) {
         int saved_errno = errno;
@@ -557,7 +605,7 @@ static int web_server_static_file(struct web_client *w, char *filename) {
                 errno = EIO;
 
             // cannot read the whole file
-            nd_log(NDLS_DAEMON, NDLP_ERR, "Web server failed to read file '%s'", web_filename);
+            nd_log(NDLS_DAEMON, NDLP_ERR, "Web server failed to read file '%s'", serve_filename);
             int saved_errno = errno;
             close(fd);
             errno = saved_errno;
@@ -576,7 +624,7 @@ static int web_server_static_file(struct web_client *w, char *filename) {
         buffer_flush(w->response.data);
 
         if(errno == EBUSY || errno == EAGAIN) {
-            netdata_log_error("%llu: File '%s' is busy, sending 307 Moved Temporarily to force retry.", w->id, web_filename);
+            netdata_log_error("%llu: File '%s' is busy, sending 307 Moved Temporarily to force retry.", w->id, serve_filename);
             w->response.data->content_type = CT_TEXT_HTML;
             buffer_sprintf(w->response.header, "Location: /%s\r\n", filename);
             buffer_strcat(w->response.data, "File is currently busy, please try again later: ");
@@ -584,7 +632,7 @@ static int web_server_static_file(struct web_client *w, char *filename) {
             return HTTP_RESP_REDIR_TEMP;
         }
         else {
-            netdata_log_error("%llu: Cannot open file '%s'.", w->id, web_filename);
+            netdata_log_error("%llu: Cannot open file '%s'.", w->id, serve_filename);
             w->response.data->content_type = CT_TEXT_HTML;
             buffer_strcat(w->response.data, "Cannot open file: ");
             buffer_strcat_htmlescape(w->response.data, filename);
@@ -594,8 +642,17 @@ static int web_server_static_file(struct web_client *w, char *filename) {
     else
         close(fd);
 
+    // the content type is that of the original file, even when a precompressed sibling is served
     w->response.data->content_type = contenttype_for_filename(web_filename);
-    netdata_log_debug(D_WEB_CLIENT_ACCESS, "%llu: Sending file '%s' (%"PRId64" bytes, fd %d).", w->id, web_filename, (int64_t)statbuf.st_size, w->fd);
+    netdata_log_debug(D_WEB_CLIENT_ACCESS, "%llu: Sending file '%s' (%"PRId64" bytes, fd %d).", w->id, serve_filename, (int64_t)statbuf.st_size, w->fd);
+
+    if(precompressed_encoding) {
+        // the payload is already compressed - disable runtime compression
+        // and chunked transfer, and declare the encoding explicitly
+        web_client_release_deflate(w);
+        w->response.zoutput = false;
+        buffer_sprintf(w->response.header, "Content-Encoding: %s\r\nVary: Accept-Encoding\r\n", precompressed_encoding);
+    }
 
     w->mode = HTTP_REQUEST_MODE_GET;
     web_client_enable_wait_send(w);
